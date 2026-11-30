@@ -1,6 +1,5 @@
 using System;
 using System.Numerics;
-using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using KamiToolKit;
 using KamiToolKit.Nodes;
@@ -15,21 +14,37 @@ namespace OriginalDialogWindow.Addons;
 /// 窗口实例从首次显示一直活到插件卸载，主界面的开关只切换显示状态：
 /// 隐藏走 <see cref="AtkUnitBase.Hide"/> 且由 <see cref="AddonCloseGuard"/> 拦住随后的销毁，
 /// 避免重复 <c>Open()</c> 撞上 KamiToolKit 的"已存在"分支而再也开不出来。
+/// <para/>
+/// addon 的外框尺寸与玩家看到的面板完全一致，窗口四周那圈额外的拖动区由
+/// <see cref="Windows.DragAreaOverlay"/> 用 ImGui 覆盖层自己实现，
+/// 引擎自带的窗口拖动交互则被 <c>Flags1A3</c> 的 bit6 关掉，避免两套拖动互相打架。
 /// </remarks>
 public sealed unsafe class NoticeWindow : NativeAddon
 {
     public const string AddonInternalName = "ODWNoticeWindow";
 
     /// <summary>
+    /// 玩家看到的窗口面板尺寸，同时也是 addon 尺寸。
+    /// </summary>
+    public static readonly Vector2 PanelSize = new(180f, 100f);
+
+    /// <summary>
     /// 拖动结束后等待多久再把位置写进配置，避免拖拽过程中每帧落盘。
     /// </summary>
     private const double SavePositionDelayMilliseconds = 500d;
+
+    /// <summary>
+    /// <c>AtkUnitBase.Flags1A3</c> 的 bit6：禁用 <c>WindowCollisionNode</c> 交互。
+    /// </summary>
+    /// <remarks>
+    /// 打开后引擎不再响应"按住窗口拖动"和窗口间的碰撞，窗口位置只由本插件改写。
+    /// </remarks>
+    private const byte DisableWindowCollisionInteraction = 0x40;
 
     private readonly Configuration configuration;
     private readonly AddonCloseGuard closeGuard;
 
     private AtkUnitBase* addonPtr;
-    private ExpandedWindowNode? windowNode;
     private Vector2 lastKnownPosition;
     private DateTime pendingSaveAtUtc;
     private bool savePending;
@@ -44,11 +59,11 @@ public sealed unsafe class NoticeWindow : NativeAddon
         this.InternalName = AddonInternalName;
         this.Title = string.Empty;
         this.Subtitle = string.Empty;
-        this.Size = new Vector2(180f, 100f);
+        this.Size = PanelSize;
         this.OpenInBounds = false;
         this.RememberClosePosition = false;
         this.EnableContextMenu = false;
-        this.CreateWindowNode = () => this.windowNode = new ExpandedWindowNode
+        this.CreateWindowNode = static () => new WindowNode
         {
             ShowCloseButton = true,
             ShowConfigButton = false,
@@ -61,9 +76,24 @@ public sealed unsafe class NoticeWindow : NativeAddon
     /// </summary>
     /// <remarks>
     /// 返回主菜单、跨区这类场景会让引擎重建整个 UI，addon 被销毁后 <see cref="OnFinalize"/> 会把指针清掉。
-    /// 这个属性就是判断“能不能继续往这个 addon 上写东西”的入口。
+    /// 这个属性就是判断"能不能继续往这个 addon 上写东西"的入口。
     /// </remarks>
     public bool IsOperational => this.addonPtr is not null;
+
+    /// <summary>
+    /// 窗口面板当前是否显示在画面上。
+    /// </summary>
+    public bool IsPanelVisible => this.addonPtr is not null && this.addonPtr->IsVisible;
+
+    /// <summary>
+    /// 窗口面板左上角的屏幕位置（游戏 UI 坐标）。
+    /// </summary>
+    /// <remarks>
+    /// addon 已被销毁时退回配置里记下的最后位置，这样覆盖层不会跳到 (0,0)。
+    /// </remarks>
+    public Vector2 PanelPosition => this.addonPtr is not null
+        ? new Vector2(this.addonPtr->X, this.addonPtr->Y)
+        : new Vector2(this.configuration.NativeWindowX, this.configuration.NativeWindowY);
 
     protected override void OnSetup(AtkUnitBase* addon, Span<AtkValue> atkValueSpan)
     {
@@ -78,11 +108,11 @@ public sealed unsafe class NoticeWindow : NativeAddon
         // 过场加载时不因 LoadScreen 被关闭。
         addon->DisableCloseOnLoadScreen = true;
 
-        if (this.configuration.HasNativeWindowPosition)
-            this.SetWindowPosition(new Vector2(this.configuration.NativeWindowX, this.configuration.NativeWindowY));
+        // 拖动交给 DragAreaOverlay，这里关掉引擎自己的窗口拖动与碰撞交互。
+        addon->Flags1A3 |= DisableWindowCollisionInteraction;
 
-        // 窗口节点在 Setup 之前已经创建并同步过尺寸，这里再确保一次拖动区已经外扩。
-        this.windowNode?.ApplyDragArea();
+        if (this.configuration.HasNativeWindowPosition)
+            this.SetPanelPosition(new Vector2(this.configuration.NativeWindowX, this.configuration.NativeWindowY));
 
         this.lastKnownPosition = new Vector2(addon->X, addon->Y);
     }
@@ -96,12 +126,12 @@ public sealed unsafe class NoticeWindow : NativeAddon
     {
         addon->IgnoreUIDisplayMode = true;
 
+        // 引擎重建 UI 时会把标志位刷回默认值，每帧补一次这个关闭位。
+        addon->Flags1A3 |= DisableWindowCollisionInteraction;
+
         // 兜底：任何绕过 Close/Hide 虚表把窗口藏起来的路径，都在下一帧恢复显示。
         if (this.wantVisible && !addon->IsVisible)
             addon->IsVisible = true;
-
-        // 引擎或布局重建偶尔会把拖动区缩回窗口尺寸，这里每帧校正（值没变则不写入）。
-        this.windowNode?.ApplyDragArea();
 
         this.TrackPosition(addon);
     }
@@ -156,6 +186,19 @@ public sealed unsafe class NoticeWindow : NativeAddon
     }
 
     /// <summary>
+    /// 把窗口直接摆到指定的屏幕位置（游戏 UI 坐标），同时记进配置。
+    /// </summary>
+    public void SetPanelPosition(Vector2 panelPosition)
+    {
+        if (this.addonPtr is null)
+            return;
+
+        this.SetWindowPosition(panelPosition);
+        this.lastKnownPosition = panelPosition;
+        this.RecordPosition(panelPosition);
+    }
+
+    /// <summary>
     /// 把窗口移到当前游戏画面的正中央。
     /// </summary>
     public void MoveToScreenCenter()
@@ -168,11 +211,9 @@ public sealed unsafe class NoticeWindow : NativeAddon
             return;
 
         var screenSize = (Vector2)stage->ScreenSize;
-        var target = (screenSize / 2f) - (this.Size / 2f);
+        var target = (screenSize / 2f) - (PanelSize / 2f);
 
-        this.SetWindowPosition(target);
-        this.lastKnownPosition = target;
-        this.RecordPosition(target);
+        this.SetPanelPosition(target);
         this.FlushPosition();
     }
 

@@ -24,13 +24,32 @@
 - 窗口不会响应游戏的隐藏窗口键(`Del`)：`AtkUnitBase.IgnoreUIDisplayMode` 在 `OnSetup` 与 `OnUpdate` 中持续置为 `true`。
 - 窗口不会响应关闭窗口键(`Esc`)、关闭按钮、`CloseAll`、界面隐藏：`AddonCloseGuard` 挂接了引擎静态虚表 `AtkUnitBase.StaticVirtualTablePointer->Close` 与 `->Hide`，只对本插件的 addon(`ODWNoticeWindow`)拦截，其他 addon 原样放行。同时 `DisableUnfocusedCloseOnEsc`、`DisableCloseOnLoadScreen` 置为 `true` 作为第二层保险。
 - 窗口可拖到游戏画面之外：`DisableClamping = true`(KamiToolKit 默认值)且 `OpenInBounds = false`，位置不会被钳制回屏幕内。
-- 整个面板都能按住拖动，且拖动区比窗口四周各多出 25% 窗口长宽：见下节。
+- 整个面板都能按住拖动，且拖动区比窗口四周各多出 25% 窗口长宽：拖动由插件自己实现，见下节。
 
-### 拖动区为什么比窗口大
+### 拖动是怎么做的
 
-FFXIV 原生窗口的"按住移动"由窗口的碰撞节点驱动(`AtkUnitBase.WindowCollisionNode`，KamiToolKit 里对应 `ComponentNode.CollisionNode` 与标题栏的 `WindowNode.HeaderCollisionNode`)。它们默认与窗口同尺寸，所以默认只有标题栏和面板本体能拖。
+引擎自带的窗口拖动**没法**把命中区扩到面板之外。实测六轮，改的东西和结果对不上：
 
-`ExpandedWindowNode` 继承 `WindowNode` 并在 `OnSizeChanged()` 里把这两个碰撞节点改成窗口的 1.5 倍尺寸、位置往左上偏移 0.25 个窗口长宽，于是窗口四周那圈透明区域同样可以按住拖动。`OnUpdate` 里每帧校正一次(值没变则不写入)，防止布局重建把尺寸缩回去。
+| 轮次 | 改动 | 看到的拖动区 |
+| --- | --- | --- |
+| 1 | 根碰撞节点 `270×150 @(-45,-25)` | 面板大小，整体左上平移（左上外扩、右下内缩） |
+| 2 | addon 放大到 `270×150`，面板缩小居中 | 比面板还略小 |
+| 3 | 渐变层 `270×150 @(-45,-25)`，alpha 0 | 无变化 |
+| 4 | 同上，alpha 0.01 | 无变化 |
+| 5 | addon `278×166`，碰撞节点铺满，渐变层铺满内圈，面板居中 | 无变化 |
+| 6 | 同上，渐变层 alpha 255（验证是否渲染） | **连光晕都没出现**，无变化 |
+
+第 6 轮是关键：`WindowNode.BackgroundImageNode` 在这个 addon 里根本不参与渲染，自然也不会是命中判定的载体。三次"拖动区跟着图层位置走"的变化其实都来自根碰撞节点的位置，尺寸差异则由可见背景的范围解释。也就是说，**引擎的拖动判定区就等于窗口当前可见的那块面板**，从外部改不了。
+
+所以拖动改由插件接管：
+
+- `Windows/DragAreaOverlay.cs` 是一层不可见 ImGui 窗口(`NoBackground`、`NoDecoration`、`NoMove`、不可缩放)，矩形每帧跟随原生窗口，范围是**面板四周各外扩 25% 面板长宽**。
+- 在覆盖层上按下左键即进入拖动：记录起始鼠标位置与窗口位置，之后按鼠标位移改窗口位置，松开时落盘。拖动期间用 `ImGui.SetNextFrameWantCaptureMouse(true)` 保持鼠标捕获，鼠标移出覆盖层也不会漏给游戏转镜头。
+- 原生窗口的 `AtkUnitBase.Flags1A3` bit6(`DisableWindowCollisionInteraction`)在 `OnSetup` 与 `OnUpdate` 里持续置位，关掉引擎自己的窗口拖动与碰撞交互，避免两套拖动互相打架。
+- 坐标换算：`AtkStage.ScreenSize`(游戏 UI 坐标)与 `ImGui.GetIO().DisplaySize`(像素)相除得到比例，界面缩放不是 100% 时拖动速度才不会偏。
+- 覆盖层在主界面之前加入 `WindowSystem`，主界面绘制在上层，两者重叠时点击归主界面。
+
+`NoticeWindow` 的 addon 尺寸与面板尺寸一致(`PanelSize` = 180×100)，配置里存的就是窗口左上角坐标，不再需要偏移换算。
 
 ### 开关为什么不销毁窗口
 

@@ -26,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem windowSystem = new("OriginalDialogWindow");
     private readonly Configuration configuration;
     private readonly AddonCloseGuard closeGuard;
+    private readonly DragAreaOverlay dragOverlay;
     private readonly MainWindow mainWindow;
 
     private NoticeWindow noticeWindow;
@@ -50,13 +51,16 @@ public sealed class Plugin : IDalamudPlugin
         // 关闭拦截钩子挂在引擎静态虚表上，与 addon 实例无关，插件生命周期内只需要一份。
         this.closeGuard = new AddonCloseGuard(NoticeWindow.AddonInternalName, interopProvider);
         this.noticeWindow = new NoticeWindow(this.configuration, this.closeGuard);
+        this.dragOverlay = new DragAreaOverlay(this);
         this.mainWindow = new MainWindow(this.configuration, this);
 
+        // 覆盖层先加、主界面后加：主界面绘制在上层，重叠区域不会被拖动层抢走点击。
+        this.windowSystem.AddWindow(this.dragOverlay);
         this.windowSystem.AddWindow(this.mainWindow);
 
         this.noticeWindow.SetVisible(this.configuration.ShowNativeWindow);
 
-        pluginInterface.UiBuilder.Draw += this.windowSystem.Draw;
+        pluginInterface.UiBuilder.Draw += this.OnDraw;
         pluginInterface.UiBuilder.OpenMainUi += this.OpenMainWindow;
         this.framework.Update += this.OnFrameworkUpdate;
 
@@ -72,7 +76,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         this.commandManager.RemoveHandler(CommandName);
 
-        PluginInterface.UiBuilder.Draw -= this.windowSystem.Draw;
+        PluginInterface.UiBuilder.Draw -= this.OnDraw;
         PluginInterface.UiBuilder.OpenMainUi -= this.OpenMainWindow;
         this.framework.Update -= this.OnFrameworkUpdate;
 
@@ -112,6 +116,29 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private void OpenMainWindow() => this.mainWindow.IsOpen = true;
+
+    /// <summary>
+    /// 每帧先摆好拖动覆盖层，再画所有 ImGui 窗口。
+    /// </summary>
+    /// <remarks>
+    /// 覆盖层的矩形必须跟着原生窗口走，而原生窗口的位置只有引擎线程知道，
+    /// 所以放在绘制前同步一次，比在 <see cref="IFramework.Update"/> 里刷更贴近实际画面。
+    /// </remarks>
+    private void OnDraw()
+    {
+        this.UpdateDragOverlay();
+        this.windowSystem.Draw();
+    }
+
+    private void UpdateDragOverlay()
+    {
+        var visible = this.configuration.ShowNativeWindow && this.noticeWindow.IsPanelVisible;
+
+        this.dragOverlay.IsOpen = visible;
+
+        if (visible)
+            this.dragOverlay.UpdateRect(this.noticeWindow.PanelPosition);
+    }
 
     private void OnCommand(string command, string args) => this.mainWindow.Toggle();
 
